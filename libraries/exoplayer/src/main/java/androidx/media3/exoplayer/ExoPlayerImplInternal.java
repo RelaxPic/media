@@ -1808,6 +1808,7 @@ import org.jspecify.annotations.Nullable;
               && (playbackInfo.playbackState == Player.STATE_BUFFERING
                   || playbackInfo.playbackState == Player.STATE_READY)) {
             // Seek will be performed to the current position. Do nothing.
+            seekPositionAdjusted |= periodPositionUs != playbackInfo.positionUs;
             periodPositionUs = playbackInfo.positionUs;
             return;
           }
