@@ -35,6 +35,8 @@ import androidx.media3.extractor.NoOpExtractorOutput;
 import androidx.media3.extractor.PositionHolder;
 import androidx.media3.extractor.SeekMap;
 import androidx.media3.extractor.TrackOutput;
+import androidx.media3.extractor.ts.Ac3Reader;
+import androidx.media3.extractor.ts.TsPayloadReader.TrackIdGenerator;
 import androidx.media3.extractor.text.SubtitleParser;
 import androidx.media3.extractor.text.SubtitleTranscodingExtractorOutput;
 import java.io.IOException;
@@ -536,6 +538,12 @@ public final class AviExtractor implements Extractor {
       trackOutput.format(format);
       trackOutput.durationUs(durationUs);
       this.durationUs = max(this.durationUs, durationUs);
+      Ac3Reader ac3Reader = null;
+      if (MimeTypes.AUDIO_AC3.equals(format.sampleMimeType)
+          || MimeTypes.AUDIO_E_AC3.equals(format.sampleMimeType)) {
+        ac3Reader = new Ac3Reader(format.language, format.roleFlags, "video/avi");
+        ac3Reader.createTracks(extractorOutput, new TrackIdGenerator(streamId, 1));
+      }
       return new ChunkReader(
           streamId,
           aviStreamHeaderChunk,
@@ -543,7 +551,8 @@ public final class AviExtractor implements Extractor {
           MimeTypes.allSamplesAreSyncSamples(format.sampleMimeType, format.codecs)
               || "video/x-dv".equals(format.sampleMimeType)
               || "audio/x-adpcm-ima-wav".equals(format.sampleMimeType)
-              || "audio/x-adpcm-ms".equals(format.sampleMimeType));
+              || "audio/x-adpcm-ms".equals(format.sampleMimeType),
+          ac3Reader);
     } else {
       // We don't currently support tracks other than video and audio.
       return null;
