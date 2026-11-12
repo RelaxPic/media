@@ -21,12 +21,15 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static java.lang.annotation.ElementType.TYPE_USE;
 
 import androidx.annotation.IntDef;
+import androidx.annotation.Nullable;
 import androidx.media3.common.C;
+import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.Util;
 import androidx.media3.extractor.ExtractorInput;
 import androidx.media3.extractor.SeekMap;
 import androidx.media3.extractor.SeekPoint;
 import androidx.media3.extractor.TrackOutput;
+import androidx.media3.extractor.ts.Ac3Reader;
 import java.io.IOException;
 import java.lang.annotation.Documented;
 import java.lang.annotation.Retention;
@@ -55,6 +58,9 @@ import java.util.Arrays;
 
   private final AviStreamHeaderChunk streamHeaderChunk;
   private final TrackOutput trackOutput;
+  @Nullable private final Ac3Reader ac3Reader;
+  private final ParsableByteArray audioScratch = new ParsableByteArray(4096);
+  private boolean audioTimestampPending = true;
 
   /** The chunk id fourCC (example: `01wb`), as defined in the index and the movi. */
   private final int chunkId;
@@ -83,7 +89,17 @@ import java.util.Arrays;
       AviStreamHeaderChunk streamHeaderChunk,
       TrackOutput trackOutput,
       boolean allSamplesAreSyncSamples) {
+    this(id, streamHeaderChunk, trackOutput, allSamplesAreSyncSamples, null);
+  }
+
+  public ChunkReader(
+      int id,
+      AviStreamHeaderChunk streamHeaderChunk,
+      TrackOutput trackOutput,
+      boolean allSamplesAreSyncSamples,
+      @Nullable Ac3Reader ac3Reader) {
     this.streamHeaderChunk = streamHeaderChunk;
+    this.ac3Reader = ac3Reader;
     this.allSamplesAreSyncSamples = allSamplesAreSyncSamples;
     @C.TrackType int trackType = streamHeaderChunk.getTrackType();
     checkArgument(trackType == TRACK_TYPE_AUDIO || trackType == TRACK_TYPE_VIDEO);
@@ -160,6 +176,10 @@ import java.util.Arrays;
   public void onChunkStart(int size) {
     currentChunkSize = size;
     bytesRemainingInCurrentChunk = size;
+    if (ac3Reader != null && audioTimestampPending && size > 0) {
+      ac3Reader.packetStarted(getCurrentChunkTimestampUs(), 0);
+      audioTimestampPending = false;
+    }
   }
 
   /**
@@ -167,11 +187,21 @@ import java.util.Arrays;
    * parsed.
    */
   public boolean onChunkData(ExtractorInput input) throws IOException {
-    bytesRemainingInCurrentChunk -=
-        trackOutput.sampleData(input, bytesRemainingInCurrentChunk, false);
+    if (ac3Reader != null) {
+      // AVI chunks may contain partial or multiple AC-3 frames. Keep parser state across chunks.
+      int length = Math.min(bytesRemainingInCurrentChunk, audioScratch.capacity());
+      input.readFully(audioScratch.getData(), 0, length);
+      audioScratch.setPosition(0);
+      audioScratch.setLimit(length);
+      ac3Reader.consume(audioScratch);
+      bytesRemainingInCurrentChunk -= length;
+    } else {
+      bytesRemainingInCurrentChunk -=
+          trackOutput.sampleData(input, bytesRemainingInCurrentChunk, false);
+    }
     boolean done = bytesRemainingInCurrentChunk == 0;
     if (done) {
-      if (currentChunkSize > 0) {
+      if (currentChunkSize > 0 && ac3Reader == null) {
         trackOutput.sampleMetadata(
             getCurrentChunkTimestampUs(),
             (isCurrentFrameAKeyFrame() ? C.BUFFER_FLAG_KEY_FRAME : 0),
@@ -185,6 +215,10 @@ import java.util.Arrays;
   }
 
   public void seekToPosition(long position) {
+    if (ac3Reader != null) {
+      ac3Reader.seek();
+      audioTimestampPending = true;
+    }
     if (indexSize == 0) {
       currentChunkIndex = 0;
     } else {
