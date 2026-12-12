@@ -1025,28 +1025,37 @@ public final class Mp4Extractor implements Extractor {
       // start codes as we encounter them.
       while (sampleBytesRead < sampleSize) {
         if (sampleCurrentNalBytesRemaining == 0) {
-          int nalUnitPrefixLength = track.track.nalUnitLengthFieldLength;
-          int numberOfBytesToDetermineSampleDependencies = 0;
-          if (!isSampleDependedOn
-              && nalUnitPrefixLength + NalUnitUtil.numberOfBytesInNalUnitHeader(track.track.format)
-                  <= sampleSize - sampleBytesRead) {
-            // Parsing sample dependencies needs the first few NAL unit bytes. Read them in the same
-            // readFully call that reads the NAL length. This ensures sampleBytesRead,
-            // sampleBytesWritten and isSampleDependedOn remain in a consistent state if we have
-            // read failures.
-            numberOfBytesToDetermineSampleDependencies =
-                NalUnitUtil.numberOfBytesInNalUnitHeader(track.track.format);
-            nalUnitPrefixLength =
-                track.track.nalUnitLengthFieldLength + numberOfBytesToDetermineSampleDependencies;
+          int nalLengthFieldLength = track.track.nalUnitLengthFieldLength;
+          int remainingSampleBytes = sampleSize - sampleBytesRead;
+          if (remainingSampleBytes < nalLengthFieldLength) {
+            throw ParserException.createForMalformedContainer(
+                "Truncated NAL length", /* cause= */ null);
           }
-          // Read the NAL length so that we know where we find the next one.
-          input.readFully(nalPrefixData, nalUnitLengthFieldLengthDiff, nalUnitPrefixLength);
-          sampleBytesRead += nalUnitPrefixLength;
+          try {
+            input.peekFully(nalPrefixData, nalUnitLengthFieldLengthDiff, nalLengthFieldLength);
+          } finally {
+            input.resetPeekPosition();
+          }
           nalPrefix.setPosition(0);
           int nalLengthInt = nalPrefix.readInt();
-          if (nalLengthInt < 0) {
+          if (nalLengthInt < 0 || nalLengthInt > remainingSampleBytes - nalLengthFieldLength) {
             throw ParserException.createForMalformedContainer(
                 "Invalid NAL length", /* cause= */ null);
+          }
+          int numberOfBytesToDetermineSampleDependencies = 0;
+          if (!isSampleDependedOn) {
+            int headerSize = NalUnitUtil.numberOfBytesInNalUnitHeader(track.track.format);
+            if (nalLengthInt >= headerSize) {
+              numberOfBytesToDetermineSampleDependencies = headerSize;
+            }
+          }
+          // Commit the prefix and optional header together, without reading into the next NAL unit.
+          int nalUnitPrefixLength =
+              nalLengthFieldLength + numberOfBytesToDetermineSampleDependencies;
+          input.readFully(nalPrefixData, nalUnitLengthFieldLengthDiff, nalUnitPrefixLength);
+          sampleBytesRead += nalUnitPrefixLength;
+          if (nalLengthInt == 0) {
+            continue;
           }
           sampleCurrentNalBytesRemaining =
               nalLengthInt - numberOfBytesToDetermineSampleDependencies;
