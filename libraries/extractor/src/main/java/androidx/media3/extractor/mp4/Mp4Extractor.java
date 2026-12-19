@@ -234,6 +234,11 @@ public final class Mp4Extractor implements Extractor {
    */
   private static final long RELOAD_MINIMUM_SEEK_DISTANCE = 256 * 1024;
 
+  // Bound lookahead independently of the untrusted size in the sample table.
+  private static final int MAX_ZERO_CHECK_BYTES = 8 * 1024;
+  // Require many empty prefixes before discarding a sample that already contained a payload.
+  private static final int MIN_ZERO_TAIL_BYTES = 64;
+
   /**
    * For poorly interleaved streams, the maximum byte difference one track is allowed to be read
    * ahead before the source will be reloaded at a new position to read another track.
@@ -268,6 +273,8 @@ public final class Mp4Extractor implements Extractor {
   private int sampleBytesRead;
   private int sampleBytesWritten;
   private int sampleCurrentNalBytesRemaining;
+  private int trailingEmptyNalBytes;
+  private long checkAacUntilUs = C.TIME_UNSET;
   private boolean isSampleDependedOn;
   private boolean seenFtypAtom;
   private boolean seekToAxteAtom;
@@ -371,6 +378,8 @@ public final class Mp4Extractor implements Extractor {
     sampleBytesRead = 0;
     sampleBytesWritten = 0;
     sampleCurrentNalBytesRemaining = 0;
+    trailingEmptyNalBytes = 0;
+    checkAacUntilUs = C.TIME_UNSET;
     isSampleDependedOn = false;
     moovAtomProcessed = false;
     xmpData = null;
@@ -1012,6 +1021,17 @@ public final class Mp4Extractor implements Extractor {
       isSampleDependedOn = true;
     }
     boolean shouldOutputSample = true;
+    if (checkAacUntilUs != C.TIME_UNSET
+        && track.sampleTable.timestampsUs[sampleIndex] < checkAacUntilUs
+        && MimeTypes.AUDIO_AAC.equals(track.track.format.sampleMimeType)
+        && track.track.format.drmInitData == null
+        && sampleBytesRead == 0
+        && sampleSize > 0
+        && sampleSize <= MAX_ZERO_CHECK_BYTES
+        && peekZeroBytes(input, sampleSize) == sampleSize) {
+      // Interleaved AAC can share the hole. Leave intact audio (and its timestamps) alone.
+      return finishSample(track, sampleIndex + 1);
+    }
     if (track.track.nalUnitLengthFieldLength != 0) {
       // Zero the top three bytes of the array that we'll use to decode nal unit lengths, in case
       // they're only 1 or 2 bytes long.
@@ -1028,6 +1048,13 @@ public final class Mp4Extractor implements Extractor {
           int nalLengthFieldLength = track.track.nalUnitLengthFieldLength;
           int remainingSampleBytes = sampleSize - sampleBytesRead;
           if (remainingSampleBytes < nalLengthFieldLength) {
+            // A hole can start partway through a slice. Only accept a long run of empty
+            // prefixes with an all-zero suffix, never a non-zero or oversized length field.
+            if (canSkipMissingAvcSample(track)
+                && (sampleBytesWritten == 0 || trailingEmptyNalBytes >= MIN_ZERO_TAIL_BYTES)
+                && peekZeroBytes(input, remainingSampleBytes) == remainingSampleBytes) {
+              return skipMissingAvcSample(track);
+            }
             throw ParserException.createForMalformedContainer(
                 "Truncated NAL length", /* cause= */ null);
           }
@@ -1055,8 +1082,21 @@ public final class Mp4Extractor implements Extractor {
           input.readFully(nalPrefixData, nalUnitLengthFieldLengthDiff, nalUnitPrefixLength);
           sampleBytesRead += nalUnitPrefixLength;
           if (nalLengthInt == 0) {
+            trailingEmptyNalBytes += nalLengthFieldLength;
+            // Avoid a separate upstream read for every empty prefix in a zero-filled block.
+            // Consume whole prefixes only. A following real NAL still needs its length field.
+            if (trailingEmptyNalBytes >= 2 * nalLengthFieldLength
+                && sampleSize - sampleBytesRead >= nalLengthFieldLength) {
+              int zeros =
+                  peekZeroBytes(input, min(sampleSize - sampleBytesRead, MAX_ZERO_CHECK_BYTES));
+              int skip = zeros - zeros % nalLengthFieldLength;
+              input.skipFully(skip);
+              sampleBytesRead += skip;
+              trailingEmptyNalBytes += skip;
+            }
             continue;
           }
+          trailingEmptyNalBytes = 0;
           sampleCurrentNalBytesRemaining =
               nalLengthInt - numberOfBytesToDetermineSampleDependencies;
           // Write a start code for the current NAL unit.
@@ -1084,6 +1124,9 @@ public final class Mp4Extractor implements Extractor {
           sampleBytesWritten += writtenBytes;
           sampleCurrentNalBytesRemaining -= writtenBytes;
         }
+      }
+      if (sampleBytesWritten == 0 && canSkipMissingAvcSample(track)) {
+        return skipMissingAvcSample(track);
       }
       sampleSize = sampleBytesWritten;
     } else if (track.track.sampleTransformation == Track.TRANSFORMATION_MEBX_UNBOX) {
@@ -1154,11 +1197,54 @@ public final class Mp4Extractor implements Extractor {
           timeUs, sampleFlags, sampleSize, /* offset= */ 0, /* cryptoData= */ null);
     }
 
-    track.sampleIndex++;
+    return finishSample(track, sampleIndex + 1);
+  }
+
+  private int peekZeroBytes(ExtractorInput input, int length) throws IOException {
+    scratch.reset(length);
+    byte[] bytes = scratch.getData();
+    try {
+      input.peekFully(bytes, 0, length);
+    } finally {
+      input.resetPeekPosition();
+    }
+    for (int i = 0; i < length; i++) {
+      if (bytes[i] != 0) {
+        return i;
+      }
+    }
+    return length;
+  }
+
+  private boolean canSkipMissingAvcSample(Mp4Track track) {
+    return trailingEmptyNalBytes >= 2 * track.track.nalUnitLengthFieldLength
+        && MimeTypes.VIDEO_H264.equals(track.track.format.sampleMimeType)
+        && track.track.format.drmInitData == null;
+  }
+
+  private int skipMissingAvcSample(Mp4Track track) throws ParserException {
+    // Do not commit partial sample data. The next sample's metadata covers only its own bytes.
+    // Walk in decode order, always moving forward, even when several sync samples are missing.
+    TrackSampleTable table = track.sampleTable;
+    int next = track.sampleIndex + 1;
+    while (next < table.sampleCount && (table.flags[next] & C.BUFFER_FLAG_KEY_FRAME) == 0) {
+      next++;
+    }
+    if (next == table.sampleCount) {
+      throw ParserException.createForMalformedContainer(
+          "No sync sample after missing AVC data", /* cause= */ null);
+    }
+    checkAacUntilUs = table.timestampsUs[next];
+    return finishSample(track, next);
+  }
+
+  private int finishSample(Mp4Track track, int nextIndex) {
+    track.sampleIndex = nextIndex;
     sampleTrackIndex = C.INDEX_UNSET;
     sampleBytesRead = 0;
     sampleBytesWritten = 0;
     sampleCurrentNalBytesRemaining = 0;
+    trailingEmptyNalBytes = 0;
     isSampleDependedOn = false;
     return RESULT_CONTINUE;
   }
